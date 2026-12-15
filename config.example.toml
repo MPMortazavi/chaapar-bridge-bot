@@ -1,0 +1,27 @@
+# chaapy-bridge config. Tokens come from the environment / .env:
+#   TELEGRAM_TOKEN=...   CHAAPAR_TOKEN=...
+
+database = "bridge.sqlite3"   # message-id mapping (SQLite); override with BRIDGE_DB
+log_level = "INFO"
+
+[telegram]
+# Telegram is filtered in Iran: an HTTP(S) or SOCKS proxy (pip install "chaapy-bridge[socks]")
+# proxy = "socks5://127.0.0.1:1080"   # or set TELEGRAM_PROXY
+# api_url = "https://api.telegram.org"
+
+[chaapar]
+# api_url = "https://web.chaapar.ir"
+
+# One [[pairs]] block per mirrored pair. kind = "channel" or "group".
+# direction = "both" (default), "telegram_to_chaapar" or "chaapar_to_telegram".
+[[pairs]]
+name = "news"
+kind = "channel"
+telegram = -1001234567890      # Telegram channel id (-100...)
+chaapar = 3658000000000000     # Chaapar channel id
+
+[[pairs]]
+name = "chat"
+kind = "group"
+telegram = -1009876543210      # Telegram supergroup id (-100...)
+chaapar = 3658000000000123     # Chaapar group id
