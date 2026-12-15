@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.18"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chaapy-bridge"
+version = "0.1.0"
+description = "Telegram <-> Chaapar bridge bot: mirror channels and groups in both directions."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Mohammad Parsa Mortazavi" }]
+keywords = ["chaapar", "telegram", "bridge", "bot", "mirror"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Communications :: Chat",
+]
+dependencies = [
+    "chaapy>=0.4.0",
+    "httpx>=0.26,<1.0",
+    "tomli>=1.1; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+socks = ["httpx[socks]>=0.26,<1.0"]
+dev = ["pytest>=7", "pytest-asyncio>=0.21"]
+
+[project.scripts]
+chaapy-bridge = "chaapy_bridge.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/MPMortazavi/chaapar-bridge-bot"
+Issues = "https://github.com/MPMortazavi/chaapar-bridge-bot/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["chaapy_bridge"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
