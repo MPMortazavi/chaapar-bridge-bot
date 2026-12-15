@@ -1,0 +1,7 @@
+.git
+.venv
+.env
+config.toml
+*.sqlite3*
+tests
+__pycache__
