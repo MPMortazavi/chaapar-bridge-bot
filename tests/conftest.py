@@ -199,7 +199,8 @@ class Env:
         return as_channel_post(getattr(self.factory, builder)(*args, **kwargs))
 
     def ch_sends(self) -> List[Any]:
-        return [c for c in self.ch.calls if c.method in ("sendMessage", "sendPhoto", "sendDocument")]
+        return [c for c in self.ch.calls if c.method in ("sendMessage", "sendPhoto", "sendDocument", "sendVideo",
+                                                         "sendVoice", "sendLocation", "sendMediaGroup")]
 
 
 @pytest.fixture

@@ -68,28 +68,87 @@ async def test_photo_skips_sizes_over_chaapar_limit(env):
     assert env.tg.downloads == ["mid"]
 
 
-@pytest.mark.parametrize("field,obj,name", [
-    ("video", {"file_id": "v1", "mime_type": "video/mp4"}, "video.mp4"),
-    ("video", {"file_id": "v2", "mime_type": "video/quicktime", "file_name": "clip"}, "clip.mov"),
-    ("audio", {"file_id": "a1", "mime_type": "audio/mpeg", "file_name": "song.mp3"}, "song.mp3"),
-    ("voice", {"file_id": "o1", "mime_type": "audio/ogg"}, "voice.ogg"),
-    ("video_note", {"file_id": "n1"}, "video_note.mp4"),
-    ("document", {"file_id": "d1", "mime_type": "application/pdf", "file_name": "report.pdf"}, "report.pdf"),
-    ("animation", {"file_id": "g1", "mime_type": "video/mp4"}, "animation.mp4"),
-    ("sticker", {"file_id": "s1", "is_video": True, "is_animated": False}, "sticker.webm"),
+@pytest.mark.parametrize("field,obj,method,upload,name", [
+    ("video", {"file_id": "v1", "mime_type": "video/mp4"}, "sendVideo", "video", "video.mp4"),
+    ("video", {"file_id": "v2", "mime_type": "video/quicktime", "file_name": "clip"}, "sendVideo", "video",
+     "clip.mov"),
+    ("video_note", {"file_id": "n1"}, "sendVideo", "video", "video_note.mp4"),
+    ("animation", {"file_id": "g1", "mime_type": "video/mp4"}, "sendVideo", "video", "animation.mp4"),
+    ("sticker", {"file_id": "s1", "is_video": True, "is_animated": False}, "sendVideo", "video", "sticker.webm"),
+    ("audio", {"file_id": "a1", "mime_type": "audio/mpeg", "file_name": "song.mp3"}, "sendVoice", "voice",
+     "song.mp3"),
+    ("audio", {"file_id": "a2", "mime_type": "audio/mp4", "file_name": "track.m4a"}, "sendVoice", "voice",
+     "track.m4a"),
+    ("document", {"file_id": "d1", "mime_type": "application/pdf", "file_name": "report.pdf"}, "sendDocument",
+     "document", "report.pdf"),
+    ("video", {"file_id": "v3", "mime_type": "video/x-flv", "file_name": "old.flv"}, None, None, None),
 ])
-async def test_files_are_sent_as_documents(env, field, obj, name):
+async def test_files_use_native_chaapar_methods(env, field, obj, method, upload, name):
     env.tg.add_file(obj["file_id"], b"DATA")
     fields = {field: {**obj, "file_unique_id": "u" + obj["file_id"], "file_size": 4}}
     if field == "animation":
         fields["document"] = dict(fields["animation"])
     await env.from_tg(env.tg_message(TG_CHANNEL, 30, caption="cap", **fields))
     call = one(env.ch_sends())
-    assert call.method == "sendDocument"
+    if method is None:  # a video format Chaapar does not accept: notice
+        assert call.method == "sendMessage" and "«.flv»" in call.params["text"]
+        return
+    assert call.method == method
     assert call.params["document_name"] == name
     assert call.params["caption"] == "cap"
-    assert call.files["document"][1] == b"DATA"
+    assert call.files[upload] == (name, b"DATA", call.files[upload][2])
+    assert "duration" not in call.params  # an audio file is not a voice message
     assert env.store.edit_target("tg", TG_CHANNEL, 30).editable == "caption"
+    if method == "sendVideo":
+        assert call.message.media_type == "video"
+
+
+async def test_voice_is_a_chaapar_voice_message_with_duration(env):
+    env.tg.add_file("o1", b"OggS")
+    await env.from_tg(env.tg_message(TG_GROUP, 36, voice={"file_id": "o1", "file_unique_id": "uo",
+                                                          "mime_type": "audio/ogg", "duration": 7}))
+    call = one(env.ch_sends())
+    assert call.method == "sendVoice" and call.params["duration"] == 7
+    assert call.params["document_name"] == "voice.ogg" and call.params["caption"] == "Ali Rezaei:"
+    assert call.message.media_type == "voice" and call.message.voice.duration == 7
+
+
+@pytest.mark.parametrize("duration,sent", [(0, 1), (None, 1), (5000, 3600)])
+async def test_voice_duration_is_positive_and_within_limit(env, duration, sent):
+    env.tg.add_file("o", b"OggS")
+    voice = {"file_id": "o", "mime_type": "audio/ogg"}
+    if duration is not None:
+        voice["duration"] = duration
+    await env.from_tg(env.tg_message(TG_CHANNEL, 37, voice=voice))
+    assert one(env.ch_sends()).params["duration"] == sent
+
+
+async def test_rejected_video_or_voice_is_sent_as_document(env):
+    env.tg.add_file("v", b"DATA")
+    env.ch.queue_error("sendVideo", 400, "File content does not match its extension")
+    await env.from_tg(env.tg_message(TG_CHANNEL, 38, caption="c", video={"file_id": "v", "mime_type": "video/mp4",
+                                                                         "file_unique_id": "uv"}))
+    calls = env.ch_sends()
+    assert [c.method for c in calls] == ["sendVideo", "sendDocument"]
+    assert calls[1].params["document_name"] == "video.mp4" and calls[1].params["caption"] == "c"
+    assert env.tg.downloads == ["v"]  # downloaded once
+    assert env.store.cached_file("tg2ch", "uv", "document") == calls[1].result["document_file"]["file_id"]
+    # m4a is not a Chaapar document format: no second try, a notice
+    env.tg.add_file("m", b"DATA")
+    env.ch.queue_error("sendVoice", 400, "File content does not match its extension")
+    await env.from_tg(env.tg_message(TG_CHANNEL, 39, audio={"file_id": "m", "mime_type": "audio/mp4",
+                                                            "file_name": "a.m4a"}))
+    assert [c.method for c in env.ch_sends()[2:]] == ["sendVoice", "sendMessage"]
+
+
+async def test_cached_video_file_id_is_reused(env):
+    env.tg.add_file("v", b"DATA")
+    video = {"file_id": "v", "file_unique_id": "same", "mime_type": "video/mp4", "file_size": 4}
+    await env.from_tg(env.tg_message(TG_CHANNEL, 40, video=video))
+    await env.from_tg(env.tg_message(TG_CHANNEL, 41, video=video))
+    first, second = env.ch_sends()
+    assert second.files == {} and second.params["video"] == first.result["video"]["file_id"]
+    assert env.tg.downloads == ["v"]
 
 
 @pytest.mark.parametrize("fields", [
@@ -117,11 +176,31 @@ async def test_animated_sticker_without_thumbnail_becomes_text(env):
     assert env.tg.downloads == []
 
 
+async def test_location_and_venue_use_send_location(env):
+    await env.from_tg(env.tg_message(TG_CHANNEL, 42, location={"latitude": 35.7, "longitude": 51.4}))
+    await env.from_tg(env.tg_message(TG_GROUP, 43, venue={"location": {"latitude": 1, "longitude": 2},
+                                                          "title": "Cafe", "address": "Main st"},
+                                     location={"latitude": 1, "longitude": 2}))
+    first, second = env.ch_sends()
+    assert first.method == second.method == "sendLocation"
+    assert first.params == {"chat_id": CH_CHANNEL, "latitude": 35.7, "longitude": 51.4}
+    assert second.params["caption"] == "Ali Rezaei:\nCafe — Main st"
+    assert second.message.location.latitude == 1
+    # live location updates (edits) are not mirrored
+    await env.from_tg(env.tg_message(TG_CHANNEL, 42, location={"latitude": 35.8, "longitude": 51.4}), edited=True)
+    assert env.ch.calls_of("editMessage") == [] and env.store.edit_target("tg", TG_CHANNEL, 42) is None
+
+
+async def test_location_rejected_by_chaapar_falls_back_to_text(env):
+    env.ch.queue_error("sendLocation", 400, "Invalid coordinates (latitude -90..90, longitude -180..180)")
+    await env.from_tg(env.tg_message(TG_CHANNEL, 44, location={"latitude": 35.7, "longitude": 51.4}))
+    calls = env.ch_sends()
+    assert [c.method for c in calls] == ["sendLocation", "sendMessage"]
+    assert calls[1].params["text"].startswith("📍 موقعیت مکانی\n35.7, 51.4\nhttps://www.openstreetmap.org/")
+
+
 @pytest.mark.parametrize("fields,expected", [
-    ({"location": {"latitude": 35.7, "longitude": 51.4}},
-     "📍 موقعیت مکانی\n35.7, 51.4\nhttps://www.openstreetmap.org/?mlat=35.7&mlon=51.4#map=16/35.7/51.4"),
-    ({"venue": {"location": {"latitude": 1, "longitude": 2}, "title": "Cafe", "address": "Main st"},
-      "location": {"latitude": 1, "longitude": 2}}, "📍 Cafe — Main st\n1, 2\n"),
+    ({"location": {"latitude": 135.7, "longitude": 51.4}}, "📍 موقعیت مکانی\n135.7, 51.4\n"),
     ({"contact": {"phone_number": "+98912", "first_name": "Reza"}}, "👤 مخاطب: Reza\n📞 +98912"),
     ({"poll": {"question": "Q?", "options": [{"text": "A"}, {"text": "B"}]}}, "📊 نظرسنجی: Q?\n▫️ A\n▫️ B"),
     ({"dice": {"emoji": "🎲", "value": 4}}, "🎲 4"),
@@ -137,18 +216,149 @@ async def test_non_file_content_becomes_text(env, fields, expected):
 async def test_service_messages_are_ignored(env):
     await env.from_tg(env.tg_message(TG_GROUP, 34, new_chat_members=[{"id": 1}]))
     await env.from_tg(env.tg_message(TG_GROUP, 35, pinned_message={"message_id": 1}))
-    assert env.ch_sends() == []
+    assert env.ch_sends() == [] and env.ch.calls_of("pinChatMessage") == []
 
 
-async def test_album_items_prefix_only_first(env):
+def photo(fid, size=len(JPEG)):
+    return [{"file_id": fid, "file_unique_id": "u" + fid, "width": 10, "height": 10, "file_size": size}]
+
+
+MP4 = b"\x00\x00\x00\x18ftypisom" + b"0" * 16
+
+
+async def test_album_is_one_chaapar_album(env):
+    env.tg.add_file("p1", JPEG)
+    env.tg.add_file("v2", MP4)
+    await env.from_tg(env.tg_message(TG_GROUP, 400, photo=photo("p1"), media_group_id="g", caption="album"))
+    await env.from_tg(env.tg_message(TG_GROUP, 401, media_group_id="g",
+                                     video={"file_id": "v2", "file_unique_id": "uv2", "mime_type": "video/mp4"}))
+    assert env.ch_sends() == []  # waiting for more items
+    await env.bridge.wait_idle()
+    call = one(env.ch_sends())
+    assert call.method == "sendMediaGroup"
+    assert call.params["caption"] == "Ali Rezaei:\nalbum"
+    assert [(m["type"], m["media"]) for m in call.params["media"]] == [("photo", "attach://file0"),
+                                                                        ("video", "attach://file1")]
+    assert call.files["file0"][1] == JPEG and call.files["file1"] == ("video.mp4", MP4, "video/mp4")
+    album = call.message
+    assert album.media_type == "album" and album.caption == "Ali Rezaei:\nalbum"
+    assert env.store.chaapar_for(TG_GROUP, 400) == env.store.chaapar_for(TG_GROUP, 401) == album.message_id
+    assert env.store.edit_target("tg", TG_GROUP, 400).editable == "caption"
+    assert env.store.edit_target("tg", TG_GROUP, 401) is None
+    # the Chaapar file_ids are cached per item
+    assert env.store.cached_file("tg2ch", "up1", "photo") == album.media[0].file_id
+    assert env.store.cached_file("tg2ch", "uv2", "video") == album.media[1].file_id
+
+
+async def test_album_is_sent_after_the_delay(env):
+    env.bridge.album_delay = 0.01
     for fid in ("p1", "p2"):
         env.tg.add_file(fid, JPEG)
-    photo = lambda fid: [{"file_id": fid, "width": 10, "height": 10, "file_size": len(JPEG)}]  # noqa: E731
-    await env.from_tg(env.tg_message(TG_GROUP, 40, photo=photo("p1"), media_group_id="g", caption="album"))
-    await env.from_tg(env.tg_message(TG_GROUP, 41, photo=photo("p2"), media_group_id="g"))
-    first, second = env.ch_sends()
-    assert first.params["caption"] == "Ali Rezaei:\nalbum"
-    assert "caption" not in second.params
+    await env.from_tg(env.tg_message(TG_CHANNEL, 402, photo=photo("p1"), media_group_id="t"))
+    await env.from_tg(env.tg_message(TG_CHANNEL, 403, photo=photo("p2"), media_group_id="t"))
+    import asyncio
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if env.ch_sends():
+            break
+    await env.bridge._sequencer.wait()
+    assert one(env.ch_sends()).method == "sendMediaGroup"
+    assert env.bridge._albums == {}
+
+
+async def test_newer_message_sends_the_waiting_album_first(env):
+    for fid in ("p1", "p2"):
+        env.tg.add_file(fid, JPEG)
+    await env.from_tg(env.tg_message(TG_CHANNEL, 404, photo=photo("p1"), media_group_id="o"))
+    await env.from_tg(env.tg_message(TG_CHANNEL, 405, photo=photo("p2"), media_group_id="o"))
+    await env.from_tg(env.tg_message(TG_CHANNEL, 406, text="after"))
+    assert [c.method for c in env.ch_sends()] == ["sendMediaGroup", "sendMessage"]
+    await env.bridge.wait_idle()
+    assert len(env.ch_sends()) == 2  # the timer's flush finds nothing left
+
+
+async def test_album_captions_edits_and_duplicates_while_waiting(env):
+    for fid in ("p1", "p2", "p3"):
+        env.tg.add_file(fid, JPEG)
+    await env.from_tg(env.tg_message(TG_CHANNEL, 407, photo=photo("p1"), media_group_id="c", caption="one"))
+    item2 = env.tg_message(TG_CHANNEL, 408, photo=photo("p2"), media_group_id="c", caption="two")
+    await env.from_tg(item2)
+    await env.from_tg(item2)  # duplicate delivery
+    await env.from_tg(env.tg_message(TG_CHANNEL, 408, photo=photo("p2"), media_group_id="c", caption="TWO"),
+                      edited=True)
+    await env.from_tg(env.tg_message(TG_CHANNEL, 409, photo=photo("p3"), media_group_id="c", caption="one"))
+    await env.bridge.wait_idle()
+    call = one(env.ch_sends())
+    assert len(call.params["media"]) == 3 and call.params["caption"] == "one\nTWO"
+    # several different captions: no single item can edit the album caption
+    assert all(env.store.edit_target("tg", TG_CHANNEL, m) is None for m in (407, 408, 409))
+
+
+async def test_album_with_an_unsendable_item_gets_a_notice(env):
+    for fid in ("p1", "p2"):
+        env.tg.add_file(fid, JPEG)
+    await env.from_tg(env.tg_message(TG_GROUP, 410, photo=photo("p1"), media_group_id="n", caption="c"))
+    await env.from_tg(env.tg_message(TG_GROUP, 411, photo=photo("p2"), media_group_id="n"))
+    await env.from_tg(env.tg_message(TG_GROUP, 412, media_group_id="n",
+                                     video={"file_id": "big", "file_size": 30 * MB, "mime_type": "video/mp4"}))
+    await env.bridge.wait_idle()
+    album, note = env.ch_sends()
+    assert album.method == "sendMediaGroup" and len(album.params["media"]) == 2
+    assert note.method == "sendMessage"
+    assert note.params["text"].startswith("Ali Rezaei:\n⚠️ ویدیو منتقل نشد: حجم آن بیش از 20 MB")
+    assert env.store.chaapar_for(TG_GROUP, 412) == note.result["message_id"]
+
+
+async def test_album_falls_back_to_single_items(env):
+    for fid in ("p1", "p2"):
+        env.tg.add_file(fid, JPEG)
+    env.ch.queue_error("sendMediaGroup", 400, "Photo is too large (max 5 MB)")
+    await env.from_tg(env.tg_message(TG_GROUP, 413, photo=photo("p1"), media_group_id="f", caption="album"))
+    await env.from_tg(env.tg_message(TG_GROUP, 414, photo=photo("p2"), media_group_id="f"))
+    await env.bridge.wait_idle()
+    calls = env.ch_sends()
+    assert [c.method for c in calls] == ["sendMediaGroup", "sendPhoto", "sendPhoto"]
+    assert calls[1].params["caption"] == "Ali Rezaei:\nalbum" and "caption" not in calls[2].params
+    assert env.tg.downloads == ["p1", "p2"]  # not downloaded again
+    assert env.store.chaapar_for(TG_GROUP, 414) == calls[2].result["message_id"]
+
+
+async def test_single_item_and_document_albums_are_sent_per_item(env):
+    env.tg.add_file("p1", JPEG)
+    await env.from_tg(env.tg_message(TG_CHANNEL, 415, photo=photo("p1"), media_group_id="s"))
+    await env.bridge.wait_idle()
+    assert one(env.ch_sends()).method == "sendPhoto"
+    for fid in ("d1", "d2"):
+        env.tg.add_file(fid, b"PDF")
+    await env.from_tg(env.tg_message(TG_GROUP, 416, media_group_id="d", caption="docs",
+                                     document={"file_id": "d1", "file_name": "a.pdf", "file_size": 3}))
+    await env.from_tg(env.tg_message(TG_GROUP, 417, media_group_id="d",
+                                     document={"file_id": "d2", "file_name": "b.pdf", "file_size": 3}))
+    first, second = env.ch_sends()[1:]
+    assert first.method == second.method == "sendDocument"  # sent at once, not as an album
+    assert first.params["caption"] == "Ali Rezaei:\ndocs" and "caption" not in second.params
+
+
+# --- pins -------------------------------------------------------------------------
+async def test_telegram_pin_is_mirrored(env):
+    await env.from_tg(env.tg_message(TG_GROUP, 418, text="important"))
+    mirrored = env.store.chaapar_for(TG_GROUP, 418)
+    env.ch.add_chat(CH_GROUP, "group")
+    await env.from_tg(env.tg_message(TG_GROUP, 419, pinned_message={"message_id": 418, "date": 0}))
+    pin = one(env.ch.calls_of("pinChatMessage"))
+    assert pin.params == {"chat_id": CH_GROUP, "message_id": mirrored}
+    assert env.ch.pinned_message(CH_GROUP) == mirrored
+    assert len(env.ch_sends()) == 1  # the service message itself is not relayed
+
+
+async def test_pin_of_unknown_message_or_without_right_is_logged(env, caplog):
+    await env.from_tg(env.tg_message(TG_GROUP, 420, pinned_message={"message_id": 1}))
+    assert env.ch.calls_of("pinChatMessage") == []
+    env.store.add_link("ch", TG_GROUP, 421, CH_GROUP, 9001, "text")  # a mirror of a Chaapar message
+    env.ch.queue_error("pinChatMessage", 403, "Bot needs the can_pin_messages admin right in this chat")
+    await env.from_tg(env.tg_message(TG_GROUP, 422, pinned_message={"message_id": 421}))
+    assert one(env.ch.calls_of("pinChatMessage")).params["message_id"] == 9001
+    assert "Cannot pin Chaapar message 9001" in caplog.text
 
 
 # --- limits -----------------------------------------------------------------------
