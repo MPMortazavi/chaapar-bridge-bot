@@ -56,30 +56,65 @@ def file_name(name: Optional[str], mime: Optional[str], default_stem: str, defau
 # =====================================================================================
 # Telegram -> Chaapar
 # =====================================================================================
+#: how a Telegram file is sent on Chaapar: sendPhoto / sendVideo / sendVoice (voice message,
+#: positive duration) / sendVoice without duration (audio file) / sendDocument
+PHOTO, VIDEO, VOICE, AUDIO, DOCUMENT = "photo", "video", "voice", "audio", "document"
+#: kinds Chaapar accepts in an album (sendMediaGroup)
+ALBUM_KINDS = (PHOTO, VIDEO)
+
+
 @dataclass(frozen=True)
 class TelegramFile:
-    """A Telegram file to re-send on Chaapar, as a photo or as a document."""
+    """A Telegram file to re-send on Chaapar; ``kind`` picks the Chaapar method."""
 
     label: str
     file_id: str
     unique_id: Optional[str]
     size: Optional[int]
     filename: str
-    as_photo: bool
+    kind: str
+    duration: Optional[int] = None  # seconds, voice messages only
 
     @property
     def extension(self) -> str:
         return extension_of(self.filename)
 
     @property
+    def as_photo(self) -> bool:
+        return self.kind == PHOTO
+
+    @property
     def chaapar_method(self) -> str:
-        return "photo" if self.as_photo else "document"
+        """``photo`` / ``video`` / ``voice`` / ``audio`` / ``document`` (also the file_id cache key)."""
+        return self.kind
 
 
-def _tg_file(label: str, obj: Dict[str, Any], filename: str, as_photo: bool) -> TelegramFile:
+@dataclass(frozen=True)
+class TelegramLocation:
+    """A Telegram location or venue, sent with Chaapar's sendLocation."""
+
+    latitude: float
+    longitude: float
+    title: Optional[str] = None
+
+
+def _tg_file(label: str, obj: Dict[str, Any], filename: str, kind: str,
+             duration: Optional[int] = None) -> TelegramFile:
     size = obj.get("file_size")
     return TelegramFile(label=label, file_id=str(obj["file_id"]), unique_id=obj.get("file_unique_id"),
-                        size=size if isinstance(size, int) else None, filename=filename, as_photo=as_photo)
+                        size=size if isinstance(size, int) else None, filename=filename, kind=kind,
+                        duration=duration)
+
+
+def _video_or_document(label: str, obj: Dict[str, Any], filename: str) -> TelegramFile:
+    kind = VIDEO if extension_of(filename) in limits.CHAAPAR_VIDEO_EXTENSIONS else DOCUMENT
+    return _tg_file(label, obj, filename, kind)
+
+
+def _voice_duration(value: Any) -> int:
+    """A positive duration (Chaapar shows the voice bubble only for ``duration > 0``), at most 3600."""
+    seconds = value if isinstance(value, int) and not isinstance(value, bool) else 0
+    return min(max(seconds, 1), limits.CHAAPAR_VOICE_DURATION_MAX)
 
 
 def best_photo_size(sizes: Any) -> Optional[Dict[str, Any]]:
@@ -92,58 +127,63 @@ def best_photo_size(sizes: Any) -> Optional[Dict[str, Any]]:
     return fitting[-1] if fitting else items[0]
 
 
-def telegram_content(msg: Dict[str, Any]) -> Union[TelegramFile, str, None]:
+def telegram_content(msg: Dict[str, Any]) -> Union[TelegramFile, TelegramLocation, str, None]:
     """What to send to Chaapar for a Telegram message.
 
-    Returns a :class:`TelegramFile`, a placeholder text (``str``) for content Chaapar
-    cannot show natively, or ``None`` for plain text and for service messages. Plain
-    text is handled by the caller (``msg["text"]``).
+    Returns a :class:`TelegramFile`, a :class:`TelegramLocation`, a placeholder text
+    (``str``) for content Chaapar cannot show natively, or ``None`` for plain text and
+    for service messages. Plain text is handled by the caller (``msg["text"]``).
     """
     if msg.get("photo"):
         best = best_photo_size(msg["photo"])
         if best is not None:
-            return _tg_file(LABEL_PHOTO, best, "photo.jpg", True)
+            return _tg_file(LABEL_PHOTO, best, "photo.jpg", PHOTO)
     if isinstance(msg.get("animation"), dict):  # also carries "document": check it first
         a = msg["animation"]
         if (a.get("mime_type") or "").lower() == "image/gif":
-            return _tg_file(LABEL_ANIMATION, a, "animation.gif", True)
-        return _tg_file(LABEL_ANIMATION, a, file_name(a.get("file_name"), a.get("mime_type"), "animation", "mp4"),
-                        False)
+            return _tg_file(LABEL_ANIMATION, a, "animation.gif", PHOTO)
+        return _video_or_document(LABEL_ANIMATION, a,
+                                  file_name(a.get("file_name"), a.get("mime_type"), "animation", "mp4"))
     if isinstance(msg.get("video"), dict):
         v = msg["video"]
-        return _tg_file(LABEL_VIDEO, v, file_name(v.get("file_name"), v.get("mime_type"), "video", "mp4"), False)
+        return _video_or_document(LABEL_VIDEO, v, file_name(v.get("file_name"), v.get("mime_type"), "video", "mp4"))
     if isinstance(msg.get("video_note"), dict):
-        return _tg_file(LABEL_VIDEO_NOTE, msg["video_note"], "video_note.mp4", False)
+        return _tg_file(LABEL_VIDEO_NOTE, msg["video_note"], "video_note.mp4", VIDEO)
     if isinstance(msg.get("voice"), dict):
         v = msg["voice"]
-        return _tg_file(LABEL_VOICE, v, file_name(None, v.get("mime_type"), "voice", "ogg"), False)
+        name = file_name(None, v.get("mime_type"), "voice", "ogg")
+        if extension_of(name) in limits.CHAAPAR_VOICE_EXTENSIONS:
+            return _tg_file(LABEL_VOICE, v, name, VOICE, _voice_duration(v.get("duration")))
+        return _tg_file(LABEL_VOICE, v, name, DOCUMENT)
     if isinstance(msg.get("audio"), dict):
         a = msg["audio"]
-        return _tg_file(LABEL_AUDIO, a, file_name(a.get("file_name"), a.get("mime_type"), "audio", "mp3"), False)
+        name = file_name(a.get("file_name"), a.get("mime_type"), "audio", "mp3")
+        kind = AUDIO if extension_of(name) in limits.CHAAPAR_VOICE_EXTENSIONS else DOCUMENT
+        return _tg_file(LABEL_AUDIO, a, name, kind)
     if isinstance(msg.get("document"), dict):
         d = msg["document"]
         name = file_name(d.get("file_name"), d.get("mime_type"), "file", "")
         as_photo = extension_of(name) in limits.CHAAPAR_PHOTO_EXTENSIONS
-        return _tg_file(LABEL_PHOTO if as_photo else LABEL_DOCUMENT, d, name, as_photo)
+        return _tg_file(LABEL_PHOTO if as_photo else LABEL_DOCUMENT, d, name, PHOTO if as_photo else DOCUMENT)
     if isinstance(msg.get("sticker"), dict):
         s = msg["sticker"]
         emoji = s.get("emoji") or ""
         if s.get("is_video"):
-            return _tg_file(LABEL_STICKER, s, "sticker.webm", False)
+            return _tg_file(LABEL_STICKER, s, "sticker.webm", VIDEO)
         if s.get("is_animated"):
             thumb = s.get("thumbnail") or s.get("thumb")
             if isinstance(thumb, dict) and thumb.get("file_id"):
-                return _tg_file(LABEL_STICKER, thumb, "sticker.webp", True)
+                return _tg_file(LABEL_STICKER, thumb, "sticker.webp", PHOTO)
             return f"[{LABEL_STICKER} {emoji}]".replace(" ]", "]")
-        return _tg_file(LABEL_STICKER, s, "sticker.webp", True)
+        return _tg_file(LABEL_STICKER, s, "sticker.webp", PHOTO)
     if isinstance(msg.get("venue"), dict):
         v = msg["venue"]
         loc = v.get("location") or {}
         title = " — ".join(x for x in (v.get("title"), v.get("address")) if x)
-        return location_text(loc.get("latitude"), loc.get("longitude"), title)
+        return _location(loc, title) or location_text(loc.get("latitude"), loc.get("longitude"), title)
     if isinstance(msg.get("location"), dict):
         loc = msg["location"]
-        return location_text(loc.get("latitude"), loc.get("longitude"))
+        return _location(loc) or location_text(loc.get("latitude"), loc.get("longitude"))
     if isinstance(msg.get("contact"), dict):
         c = msg["contact"]
         who = " ".join(x for x in (c.get("first_name"), c.get("last_name")) if x)
@@ -159,6 +199,15 @@ def telegram_content(msg: Dict[str, Any]) -> Union[TelegramFile, str, None]:
         if key in msg:
             return "[پیامی از تلگرام که در چاپار پشتیبانی نمی‌شود]"
     return None
+
+
+def _location(loc: Dict[str, Any], title: Optional[str] = None) -> Optional[TelegramLocation]:
+    lat, lng = loc.get("latitude"), loc.get("longitude")
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (lat, lng)):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return None
+    return TelegramLocation(float(lat), float(lng), title or None)
 
 
 def location_text(lat: Any, lng: Any, title: Optional[str] = None) -> str:

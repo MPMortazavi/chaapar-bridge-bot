@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable, Deque, Dict, Hashable, List, Option
 
 from chaapar import AsyncBot, Dispatcher, Router
 from chaapar.exceptions import BadRequest, ChaaparAPIError, ChaaparError
-from chaapar.types import File, Message
+from chaapar.types import BufferedInputFile, File, InputMediaPhoto, InputMediaVideo, Message
 
 from . import limits, media
 from .config import Config, Pair
@@ -39,6 +39,17 @@ ALLOWED_UPDATES = ("message", "edited_message", "channel_post", "edited_channel_
 TG_TO_CH = "tg2ch"  # file_id cache directions
 CH_TO_TG = "ch2tg"
 UNKNOWN_NAME = "کاربر"
+#: seconds to wait for the next item of a Telegram album before sending it to Chaapar
+ALBUM_DELAY = 1.0
+
+
+@dataclass
+class PendingAlbum:
+    """Items of one Telegram album (same ``media_group_id``) waiting to be sent as one Chaapar album."""
+
+    pair: Pair
+    messages: List[Dict[str, Any]]
+    timer: Optional[asyncio.TimerHandle] = None
 
 
 @dataclass(frozen=True)
@@ -80,8 +91,13 @@ class ChatSequencer:
                 del self._queues[key]
 
     async def wait(self) -> None:
-        while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        """Wait until every queued job ran (jobs submitted meanwhile included)."""
+        while True:
+            # a finished task can stay in the set until its done callback runs: wait only for the others
+            pending = [task for task in self._tasks if not task.done()]
+            if not pending:
+                return
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 def telegram_sender_name(msg: Dict[str, Any]) -> str:
@@ -112,7 +128,7 @@ class Bridge:
     """Mirrors every pair of ``config.pairs`` in both (or one) direction(s)."""
 
     def __init__(self, config: Config, telegram: TelegramClient, chaapar: AsyncBot, store: Store, *,
-                 polling_timeout: int = 25) -> None:
+                 polling_timeout: int = 25, album_delay: float = ALBUM_DELAY) -> None:
         self.config = config
         self.telegram = telegram
         self.chaapar = chaapar
@@ -121,6 +137,8 @@ class Bridge:
         self.telegram_bot_id: Optional[int] = None
         self._sequencer = ChatSequencer()
         self._seen_groups: "collections.OrderedDict[Tuple[int, str], None]" = collections.OrderedDict()
+        self.album_delay = album_delay
+        self._albums: Dict[Tuple[int, str], PendingAlbum] = {}
         self._stop = asyncio.Event()
         self.dispatcher = self._build_dispatcher()
 
@@ -183,7 +201,7 @@ class Bridge:
         except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - reported below
             chaapar_task.cancel()
         await asyncio.gather(chaapar_task, telegram_task, stop_task, return_exceptions=True)
-        await self._sequencer.wait()
+        await self.flush_albums()  # albums still waiting for their last item
         for task in (chaapar_task, telegram_task):
             if not task.cancelled() and task.exception() is not None:
                 raise task.exception()  # type: ignore[misc]
@@ -230,7 +248,13 @@ class Bridge:
         return ("tg", None)
 
     async def wait_idle(self) -> None:
-        """Wait until every queued Telegram update is processed (tests, shutdown)."""
+        """Wait until every queued Telegram update is processed, pending albums included (tests, shutdown)."""
+        await self.flush_albums()
+
+    async def flush_albums(self) -> None:
+        """Send every album still waiting for more items, then wait until the queue is empty."""
+        for key in list(self._albums):
+            self._submit_album_flush(key)
         await self._sequencer.wait()
 
     # =================================================================================
@@ -256,14 +280,168 @@ class Bridge:
         if self._is_own_telegram(msg) or self.store.is_mirror(TELEGRAM, chat_id, message_id):
             return  # loop guard
         if edited:
-            await self._edit_on_chaapar(pair, msg)
+            if not self._edit_pending_album(chat_id, msg):
+                await self._edit_on_chaapar(pair, msg)
             return
+        group = msg.get("media_group_id")
+        album_key = (chat_id, str(group)) if group else None
+        # keep the chat's order: an album still waiting for items goes out before anything newer
+        await self._flush_albums_of(chat_id, keep=album_key)
         if self.store.is_relayed(TELEGRAM, chat_id, message_id):
             return  # duplicate delivery
-        sent = await self._relay_to_chaapar(pair, msg)
+        if isinstance(msg.get("pinned_message"), dict):
+            await self._pin_on_chaapar(pair, msg["pinned_message"])
+            return
+        if album_key is not None and self._album_file(msg) is not None:
+            self._buffer_album(album_key, pair, msg)
+            return
+        await self._relay_and_link(pair, msg)
+
+    async def _relay_and_link(self, pair: Pair, msg: Dict[str, Any], prefetched: Optional[bytes] = None) -> None:
+        sent = await self._relay_to_chaapar(pair, msg, prefetched)
+        self._link_telegram(pair, msg, sent)
+
+    def _link_telegram(self, pair: Pair, msg: Dict[str, Any], sent: Sequence[Sent]) -> None:
         for item in sent:
-            self.store.add_link(TELEGRAM, chat_id, message_id, pair.chaapar_chat_id, item.message_id,
-                                item.editable, item.note)
+            self.store.add_link(TELEGRAM, pair.telegram_chat_id, int(msg["message_id"]), pair.chaapar_chat_id,
+                                item.message_id, item.editable, item.note)
+
+    async def _pin_on_chaapar(self, pair: Pair, pinned: Dict[str, Any]) -> None:
+        """A Telegram "message pinned" service message: pin the mirrored copy on Chaapar."""
+        target = pinned.get("message_id")
+        if not isinstance(target, int) or isinstance(target, bool):
+            return
+        mirrored = self.store.chaapar_for(pair.telegram_chat_id, target)
+        if mirrored is None:
+            logger.debug("Pinned Telegram message %s has no Chaapar copy", target)
+            return
+        try:
+            await self.chaapar.pin_chat_message(pair.chaapar_chat_id, mirrored)
+        except ChaaparAPIError as e:
+            logger.warning("Cannot pin Chaapar message %s: %s", mirrored, e)
+
+    # --- albums ---------------------------------------------------------------------
+    @staticmethod
+    def _album_file(msg: Dict[str, Any]) -> Optional[media.TelegramFile]:
+        """The photo / video of an album item that can go into a Chaapar album, else ``None``."""
+        content = media.telegram_content(msg)
+        if isinstance(content, media.TelegramFile) and content.kind in media.ALBUM_KINDS:
+            return content
+        return None
+
+    def _buffer_album(self, key: Tuple[int, str], pair: Pair, msg: Dict[str, Any]) -> None:
+        album = self._albums.get(key)
+        if album is None:
+            album = self._albums[key] = PendingAlbum(pair, [])
+        if any(m.get("message_id") == msg.get("message_id") for m in album.messages):
+            return  # duplicate delivery of a waiting item
+        album.messages.append(msg)
+        if album.timer is not None:
+            album.timer.cancel()
+            album.timer = None
+        if len(album.messages) >= limits.CHAAPAR_ALBUM_MAX:
+            self._submit_album_flush(key)  # Telegram albums have at most 10 items: nothing more will come
+            return
+        album.timer = asyncio.get_running_loop().call_later(self.album_delay, self._submit_album_flush, key)
+
+    def _submit_album_flush(self, key: Tuple[int, str]) -> None:
+        album = self._albums.get(key)
+        if album is not None and album.timer is not None:
+            album.timer.cancel()
+            album.timer = None
+        self._sequencer.submit(("tg", key[0]), lambda: self._flush_album(key))
+
+    def _edit_pending_album(self, chat_id: int, msg: Dict[str, Any]) -> bool:
+        """An edit of an item that is still waiting: send the edited version instead."""
+        for (chat, _), album in self._albums.items():
+            if chat != chat_id:
+                continue
+            for i, item in enumerate(album.messages):
+                if item.get("message_id") == msg.get("message_id"):
+                    album.messages[i] = msg
+                    return True
+        return False
+
+    async def _flush_albums_of(self, chat_id: int, keep: Optional[Tuple[int, str]] = None) -> None:
+        for key in [k for k in self._albums if k[0] == chat_id and k != keep]:
+            await self._flush_album(key)
+
+    async def _flush_album(self, key: Tuple[int, str]) -> None:
+        album = self._albums.pop(key, None)
+        if album is None:
+            return  # already sent
+        if album.timer is not None:
+            album.timer.cancel()
+        messages = sorted(album.messages, key=lambda m: int(m["message_id"]))
+        messages = [m for m in messages
+                    if not self.store.is_relayed(TELEGRAM, album.pair.telegram_chat_id, int(m["message_id"]))]
+        try:
+            await self._album_to_chaapar(album.pair, messages)
+        except Exception:  # noqa: BLE001 - never let one album kill the loop
+            logger.exception("Failed to relay Telegram album %s", key[1])
+
+    async def _album_to_chaapar(self, pair: Pair, messages: List[Dict[str, Any]]) -> None:
+        """Send a Telegram album as one Chaapar album (sendMediaGroup); per item when that is not possible."""
+        prepared: List[Tuple[Dict[str, Any], media.TelegramFile, Any]] = []
+        failed: List[Tuple[Dict[str, Any], media.TelegramFile, str]] = []
+        others: List[Dict[str, Any]] = []
+        for msg in messages:
+            file = self._album_file(msg)
+            if file is None:
+                others.append(msg)
+                continue
+            value, reason = await self._prepare_upload(file)
+            if reason is None:
+                prepared.append((msg, file, value))
+            else:
+                failed.append((msg, file, reason))
+        if len(prepared) >= limits.CHAAPAR_ALBUM_MIN and await self._send_chaapar_album(pair, prepared):
+            # items that could not be sent (too big, wrong format...) get a short notice each
+            name = telegram_sender_name(messages[0]) if pair.is_group else None
+            for msg, file, reason in failed:
+                note = notice(file.label, reason)
+                result = await self.chaapar.send_message(pair.chaapar_chat_id,
+                                                         render_plain(name, "", limits.CHAAPAR_TEXT_MAX, note=note))
+                self._link_telegram(pair, msg, [Sent(result.message_id)])
+            for msg in others:
+                await self._relay_and_link(pair, msg)
+            return
+        # fewer than two sendable items or the album was refused: one message per item, in order
+        downloaded = {file.file_id: value for _, file, value in prepared if isinstance(value, bytes)}
+        for msg in messages:
+            file = self._album_file(msg)
+            await self._relay_and_link(pair, msg, downloaded.get(file.file_id) if file is not None else None)
+
+    async def _send_chaapar_album(self, pair: Pair, prepared: List[Tuple[Dict[str, Any], media.TelegramFile, Any]],
+                                  ) -> bool:
+        first = prepared[0][0]
+        name = telegram_sender_name(first) if pair.is_group else None
+        captions = list(dict.fromkeys(m["caption"] for m, _, _ in prepared if m.get("caption")))
+        caption = render_plain(name, "\n".join(captions), limits.CHAAPAR_TEXT_MAX) or None
+        items = []
+        for _, file, value in prepared:
+            content = value if isinstance(value, File) else BufferedInputFile(value, file.filename)
+            items.append(InputMediaPhoto(content) if file.kind == media.PHOTO else InputMediaVideo(content))
+        try:
+            result = await self.chaapar.send_media_group(pair.chaapar_chat_id, items, caption=caption,
+                                                         reply_to=self._chaapar_reply_to(pair, first))
+        except ChaaparAPIError as e:
+            logger.info("Chaapar sendMediaGroup failed (%s); sending the items one by one", e)
+            return False
+        album = result[0] if isinstance(result, list) and result else None
+        if not isinstance(album, Message):
+            logger.warning("Unexpected sendMediaGroup result: %r", result)
+            return True  # the album was sent; there is just nothing to link
+        # one Chaapar message for the whole album: its caption is editable from the one captioned item
+        carrier = next((m for m, _, _ in prepared if m.get("caption")), first)
+        for msg, _, _ in prepared:
+            editable = "caption" if msg is carrier and len(captions) <= 1 else None
+            self._link_telegram(pair, msg, [Sent(album.message_id, editable)])
+        sent_items = album.media or []
+        if len(sent_items) == len(prepared):
+            for (_, file, _), item in zip(prepared, sent_items):
+                self.store.cache_file(TG_TO_CH, file.unique_id, file.chaapar_method, getattr(item, "file_id", None))
+        return True
 
     def _is_own_telegram(self, msg: Dict[str, Any]) -> bool:
         if self.telegram_bot_id is None:
@@ -295,7 +473,8 @@ class Bridge:
             return None
         return self.store.chaapar_for(pair.telegram_chat_id, int(reply["message_id"]))
 
-    async def _relay_to_chaapar(self, pair: Pair, msg: Dict[str, Any]) -> List[Sent]:
+    async def _relay_to_chaapar(self, pair: Pair, msg: Dict[str, Any], prefetched: Optional[bytes] = None,
+                                ) -> List[Sent]:
         chat = pair.chaapar_chat_id
         name = self._telegram_name(pair, msg)
         reply_to = self._chaapar_reply_to(pair, msg)
@@ -314,13 +493,22 @@ class Bridge:
         if content is None:
             logger.debug("Skipping Telegram message %s without relayable content", msg.get("message_id"))
             return []
+        if isinstance(content, media.TelegramLocation):
+            caption = render_plain(name, join_lines(content.title, body), limits.CHAAPAR_TEXT_MAX) or None
+            try:
+                result = await self.chaapar.send_location(chat, content.latitude, content.longitude, caption=caption,
+                                                          reply_to=reply_to)
+                return [Sent(result.message_id)]  # live location updates are not mirrored
+            except BadRequest as e:
+                logger.warning("Chaapar rejected a location: %s; sending it as text", e)
+                content = media.location_text(content.latitude, content.longitude, content.title)
         if isinstance(content, str):
             text = render_plain(name, join_lines(content, body), limits.CHAAPAR_TEXT_MAX)
             result = await self.chaapar.send_message(chat, text, reply_to=reply_to)
             return [Sent(result.message_id)]
 
         caption = render_plain(name, body, limits.CHAAPAR_TEXT_MAX) or None
-        result, reason = await self._upload_to_chaapar(content, chat, caption, reply_to)
+        result, reason = await self._upload_to_chaapar(content, chat, caption, reply_to, prefetched)
         if result is not None:
             return [Sent(result.message_id, "caption")]
         note = notice(content.label, reason or REASON_SEND_FAILED)
@@ -328,56 +516,89 @@ class Bridge:
         result = await self.chaapar.send_message(chat, text, reply_to=reply_to)
         return [Sent(result.message_id, "text", note)]
 
-    async def _upload_to_chaapar(self, file: media.TelegramFile, chat: int, caption: Optional[str],
-                                 reply_to: Optional[int]) -> Tuple[Optional[Message], Optional[str]]:
-        """Send a Telegram file to Chaapar. Returns ``(message, None)`` or ``(None, reason)``."""
-        if file.as_photo:
-            limit = limits.CHAAPAR_PHOTO_MAX
-        else:
-            if file.extension not in limits.CHAAPAR_DOCUMENT_EXTENSIONS:
-                return None, reason_bad_format(file.extension)
-            limit = limits.chaapar_document_limit(file.extension)
-        if file.size is not None and file.size > limits.TELEGRAM_DOWNLOAD_MAX:
-            return None, reason_too_big_download(limits.human_size(limits.TELEGRAM_DOWNLOAD_MAX))
-        if file.size is not None and file.size > limit:
-            return None, reason_too_big(limits.human_size(file.size), limits.human_size(limit), "چاپار")
-
-        method = file.chaapar_method
-        cached = self.store.cached_file(TG_TO_CH, file.unique_id, method)
-        if cached:
+    async def _prepare_upload(self, file: media.TelegramFile, prefetched: Optional[bytes] = None,
+                              ) -> Tuple[Any, Optional[str]]:
+        """Check the limits and get what to send: a cached Chaapar :class:`File`, the downloaded
+        bytes, or ``(None, reason)`` when the file cannot be sent."""
+        if file.extension not in limits.chaapar_extensions(file.kind):
+            return None, reason_bad_format(file.extension)
+        limit = limits.chaapar_limit(file.kind, file.extension)
+        if prefetched is None:
+            if file.size is not None and file.size > limits.TELEGRAM_DOWNLOAD_MAX:
+                return None, reason_too_big_download(limits.human_size(limits.TELEGRAM_DOWNLOAD_MAX))
+            if file.size is not None and file.size > limit:
+                return None, reason_too_big(limits.human_size(file.size), limits.human_size(limit), "چاپار")
+            cached = self.store.cached_file(TG_TO_CH, file.unique_id, file.chaapar_method)
+            if cached:
+                return File(file_id=cached), None
             try:
-                return await self._chaapar_send_file(method, chat, File(file_id=cached), file.filename,
-                                                     caption, reply_to), None
+                prefetched = await self.telegram.download(file.file_id, max_size=limits.TELEGRAM_DOWNLOAD_MAX)
+            except TelegramError as e:
+                logger.warning("Cannot download Telegram file %s: %s", file.file_id, e)
+                if "too big" in e.description.lower():
+                    return None, reason_too_big_download(limits.human_size(limits.TELEGRAM_DOWNLOAD_MAX))
+                return None, REASON_DOWNLOAD_FAILED
+            except TelegramNetworkError as e:
+                logger.warning("Cannot download Telegram file %s: %s", file.file_id, e)
+                return None, REASON_DOWNLOAD_FAILED
+        if len(prefetched) > limit:
+            return None, reason_too_big(limits.human_size(len(prefetched)), limits.human_size(limit), "چاپار")
+        return prefetched, None
+
+    async def _upload_to_chaapar(self, file: media.TelegramFile, chat: int, caption: Optional[str],
+                                 reply_to: Optional[int], prefetched: Optional[bytes] = None,
+                                 ) -> Tuple[Optional[Message], Optional[str]]:
+        """Send a Telegram file to Chaapar. Returns ``(message, None)`` or ``(None, reason)``."""
+        value, reason = await self._prepare_upload(file, prefetched)
+        if reason is not None:
+            return None, reason
+        method = file.chaapar_method
+        if isinstance(value, File):
+            try:
+                return await self._chaapar_send_file(method, chat, value, file, caption, reply_to), None
             except ChaaparAPIError as e:
                 logger.info("Cached Chaapar file_id failed (%s); uploading again", e)
                 self.store.forget_file(TG_TO_CH, file.unique_id, method)
-
+                value, reason = await self._prepare_upload(file)
+                if reason is not None:
+                    return None, reason
         try:
-            content = await self.telegram.download(file.file_id, max_size=limits.TELEGRAM_DOWNLOAD_MAX)
-        except TelegramError as e:
-            logger.warning("Cannot download Telegram file %s: %s", file.file_id, e)
-            if "too big" in e.description.lower():
-                return None, reason_too_big_download(limits.human_size(limits.TELEGRAM_DOWNLOAD_MAX))
-            return None, REASON_DOWNLOAD_FAILED
-        except TelegramNetworkError as e:
-            logger.warning("Cannot download Telegram file %s: %s", file.file_id, e)
-            return None, REASON_DOWNLOAD_FAILED
-        if len(content) > limit:
-            return None, reason_too_big(limits.human_size(len(content)), limits.human_size(limit), "چاپار")
-        try:
-            result = await self._chaapar_send_file(method, chat, content, file.filename, caption, reply_to)
+            result = await self._chaapar_send_file(method, chat, value, file, caption, reply_to)
         except BadRequest as e:
-            logger.warning("Chaapar rejected %s: %s", file.filename, e)
-            return None, REASON_SEND_FAILED
-        sent_file = result.photo_file if method == "photo" else result.document_file
+            if method in (media.VIDEO, media.VOICE, media.AUDIO) and self._fits_as_document(file, value):
+                # e.g. content the server does not accept as a video or voice: send it as a plain file
+                logger.info("Chaapar rejected %s as %s (%s); sending it as a document", file.filename, method, e)
+                method = media.DOCUMENT
+                try:
+                    result = await self._chaapar_send_file(method, chat, value, file, caption, reply_to)
+                except BadRequest as e2:
+                    logger.warning("Chaapar rejected %s: %s", file.filename, e2)
+                    return None, REASON_SEND_FAILED
+            else:
+                logger.warning("Chaapar rejected %s: %s", file.filename, e)
+                return None, REASON_SEND_FAILED
+        sent_file = result.file
         self.store.cache_file(TG_TO_CH, file.unique_id, method, getattr(sent_file, "file_id", None))
         return result, None
 
-    async def _chaapar_send_file(self, method: str, chat: int, content: Any, filename: str,
+    @staticmethod
+    def _fits_as_document(file: media.TelegramFile, content: Any) -> bool:
+        return (isinstance(content, (bytes, bytearray)) and file.extension in limits.CHAAPAR_DOCUMENT_EXTENSIONS
+                and len(content) <= limits.chaapar_document_limit(file.extension))
+
+    async def _chaapar_send_file(self, method: str, chat: int, content: Any, file: media.TelegramFile,
                                  caption: Optional[str], reply_to: Optional[int]) -> Message:
-        if method == "photo":
+        if method == media.PHOTO:
             return await self.chaapar.send_photo(chat, content, caption=caption, reply_to=reply_to)
-        return await self.chaapar.send_document(chat, content, document_name=filename, caption=caption,
+        if method == media.VIDEO:
+            return await self.chaapar.send_video(chat, content, document_name=file.filename, caption=caption,
+                                                 reply_to=reply_to)
+        if method in (media.VOICE, media.AUDIO):
+            # a positive duration makes a voice message; without it Chaapar stores an audio file
+            duration = file.duration if method == media.VOICE else None
+            return await self.chaapar.send_voice(chat, content, duration=duration, document_name=file.filename,
+                                                 caption=caption, reply_to=reply_to)
+        return await self.chaapar.send_document(chat, content, document_name=file.filename, caption=caption,
                                                 reply_to=reply_to)
 
     async def _edit_on_chaapar(self, pair: Pair, msg: Dict[str, Any]) -> None:

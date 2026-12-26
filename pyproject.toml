@@ -20,7 +20,7 @@ classifiers = [
     "Topic :: Communications :: Chat",
 ]
 dependencies = [
-    "chaapy>=0.4.0",
+    "chaapy>=0.5.0",
     "httpx>=0.26,<1.0",
     "tomli>=1.1; python_version < '3.11'",
 ]
